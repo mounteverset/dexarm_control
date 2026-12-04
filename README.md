@@ -1,1 +1,14 @@
 # dexarm_control
+
+ROS 2 Jazzy hardware interface for the Rotrics DexArm V3.2 and stock firmware V2.4.4. The plugin `dexarm_control/DexArmSystem` exports position feedback and optional position commands through `ros2_control`. The stock serial protocol lives in `src/stock_firmware.*`.
+
+From the colcon workspace, build and launch read-only encoder feedback:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+colcon build --packages-select dexarm_control
+source install/setup.bash
+ros2 launch dexarm_control dexarm.launch.py port:=/dev/ttyACM0
+```
+
+The standalone launch uses the encoder-only model in `urdf/` and publishes `/joint_states`. Use the `dexarm_description` package for the calibrated arm geometry and MoveIt bringup. The tests in `test/` emulate the serial firmware and exercise the installed ROS launch.

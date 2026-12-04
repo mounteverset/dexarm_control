@@ -1,0 +1,12 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 50
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    joint_position_controller:
+      type: forward_command_controller/ForwardCommandController
+
+joint_position_controller:
+  ros__parameters:
+    joints: [axis_a, axis_b, axis_c]
+    interface_name: position

@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<robot name="dexarm" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="port" default="/dev/ttyACM0"/>
+  <xacro:arg name="allow_motion" default="false"/>
+  <xacro:arg name="motion_center" default="unset"/>
+
+  <!-- Control interface only. These links do not describe the DexArm geometry. -->
+  <link name="base"/>
+  <xacro:macro name="axis" params="name parent">
+    <link name="${name}_link"/>
+    <joint name="${name}" type="revolute">
+      <parent link="${parent}"/>
+      <child link="${name}_link"/>
+      <limit lower="-3.141593" upper="3.141593" effort="0" velocity="0.524"/>
+    </joint>
+  </xacro:macro>
+  <xacro:axis name="axis_a" parent="base"/>
+  <xacro:axis name="axis_b" parent="axis_a_link"/>
+  <xacro:axis name="axis_c" parent="axis_b_link"/>
+
+  <ros2_control name="DexArm" type="system">
+    <hardware>
+      <plugin>dexarm_control/DexArmSystem</plugin>
+      <param name="port">$(arg port)</param>
+      <param name="allow_motion">$(arg allow_motion)</param>
+      <param name="motion_center">$(arg motion_center)</param>
+    </hardware>
+    <xacro:macro name="position_interface" params="name">
+      <joint name="${name}">
+        <state_interface name="position"/>
+        <xacro:if value="$(arg allow_motion)">
+          <command_interface name="position"/>
+        </xacro:if>
+      </joint>
+    </xacro:macro>
+    <xacro:position_interface name="axis_a"/>
+    <xacro:position_interface name="axis_b"/>
+    <xacro:position_interface name="axis_c"/>
+  </ros2_control>
+</robot>

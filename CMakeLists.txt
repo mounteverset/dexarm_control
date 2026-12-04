@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.16)
+project(dexarm_control)
+
+find_package(ament_cmake REQUIRED)
+find_package(hardware_interface REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_lifecycle REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(dexarm_control_system SHARED src/dexarm_system.cpp src/stock_firmware.cpp)
+target_compile_features(dexarm_control_system PRIVATE cxx_std_20)
+target_compile_options(dexarm_control_system PRIVATE -Wall -Wextra -Wpedantic)
+ament_target_dependencies(dexarm_control_system hardware_interface pluginlib rclcpp rclcpp_lifecycle)
+target_link_libraries(dexarm_control_system Threads::Threads)
+pluginlib_export_plugin_description_file(hardware_interface dexarm_plugin.xml)
+install(TARGETS dexarm_control_system DESTINATION lib)
+install(DIRECTORY config launch urdf DESTINATION share/${PROJECT_NAME})
+install(FILES LICENSE README.md DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(serial_bringup test/test_serial_bringup.py TIMEOUT 65)
+endif()
+
+ament_package()

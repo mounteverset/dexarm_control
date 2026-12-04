@@ -1,0 +1,6 @@
+<library path="dexarm_control_system">
+  <class name="dexarm_control/DexArmSystem" type="dexarm::DexArmSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>Rotrics DexArm encoder state and joint position commands.</description>
+  </class>
+</library>
