@@ -11,4 +11,4 @@ source install/setup.bash
 ros2 launch dexarm_control dexarm.launch.py port:=/dev/ttyACM0
 ```
 
-The standalone launch uses the encoder-only model in `urdf/` and publishes `/joint_states`. Use the `dexarm_description` package for the calibrated arm geometry and MoveIt bringup. The tests in `test/` emulate the serial firmware and exercise the installed ROS launch.
+The standalone launch uses the encoder-only model in `urdf/` and publishes `/joint_states`. The calibrated arm geometry lives in `dexarm_description` and MoveIt bringup in `dexarm_moveit_config`. The tests in `test/` emulate the serial firmware and exercise the installed ROS launch.

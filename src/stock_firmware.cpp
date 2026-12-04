@@ -18,9 +18,13 @@ namespace
 {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-const std::regex encoder_report(R"(M894 X([0-9]{1,4}) Y([0-9]{1,4}) Z([0-9]{1,4}))");
 
-void check(int result, const char * operation)
+const std::regex calibration_report(
+  R"(echo:\s+M889 X([0-9]{1,4}) Y([0-9]{1,4}) Z([0-9]{1,4})\s*)");
+const std::regex encoder_report(
+  R"(M894 X([0-9]{1,4}) Y([0-9]{1,4}) Z([0-9]{1,4})\s*)");
+
+void check(ssize_t result, const char * operation)
 {
   if (result < 0) {
     throw std::system_error(errno, std::generic_category(), operation);
@@ -33,7 +37,7 @@ EncoderTicks parse_ticks(const std::vector<std::string> & lines, const std::rege
     std::smatch match;
     if (std::regex_match(line, match, pattern)) {
       EncoderTicks ticks{std::stoi(match[1]), std::stoi(match[2]), std::stoi(match[3])};
-      if (std::ranges::all_of(ticks, [](int value) {return value < ticks_per_turn;})) {
+      if (std::ranges::all_of(ticks, [](int value) {return value >= 0 && value < ticks_per_turn;})) {
         return ticks;
       }
       break;
@@ -43,6 +47,16 @@ EncoderTicks parse_ticks(const std::vector<std::string> & lines, const std::rege
 }
 }  // namespace
 
+EncoderTicks parse_calibration_ticks(const std::vector<std::string> & lines)
+{
+  return parse_ticks(lines, calibration_report);
+}
+
+EncoderTicks parse_encoder_ticks(const std::vector<std::string> & lines)
+{
+  return parse_ticks(lines, encoder_report);
+}
+
 StockFirmware::~StockFirmware()
 {
   close();
@@ -50,6 +64,7 @@ StockFirmware::~StockFirmware()
 
 void StockFirmware::open(const std::string & path)
 {
+  close();
   fd_ = ::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   check(fd_, ("open " + path).c_str());
   try {
@@ -65,6 +80,7 @@ void StockFirmware::open(const std::string & path)
     check(tcsetattr(fd_, TCSANOW, &settings), "configure serial port");
     configured_ = true;
     check(tcflush(fd_, TCIFLUSH), "discard previous serial input");
+    rx_buffer_.clear();
 
     const auto board = exchange("M2011", 1s);
     const auto firmware = exchange("M2010", 1s);
@@ -73,8 +89,7 @@ void StockFirmware::open(const std::string & path)
     {
       throw std::runtime_error("stock backend expects DexArm hardware V3.2 and firmware V2.4.4");
     }
-    static const std::regex calibration(R"(echo:\s+M889 X([0-9]{1,4}) Y([0-9]{1,4}) Z([0-9]{1,4}))");
-    zero_ = parse_ticks(exchange("M503", 1s), calibration);
+    zero_ = parse_calibration_ticks(exchange("M503", 1s));
   } catch (...) {
     close();
     throw;
@@ -95,19 +110,31 @@ void StockFirmware::close() noexcept
     configured_ = false;
     exclusive_ = false;
   }
+  rx_buffer_.clear();
 }
 
 EncoderTicks StockFirmware::read_encoders(std::stop_token stop)
 {
-  return parse_ticks(exchange("M893", 300ms, stop, true), encoder_report);
+  return parse_encoder_ticks(exchange("M893", 300ms, stop, true));
 }
 
 EncoderTicks StockFirmware::move_to_encoders(const EncoderTicks & target, std::stop_token stop)
 {
   // Marlin runs the encoder poll after the blocking move, even if the move's ok gets lost.
-  return parse_ticks(exchange(
+  return parse_encoder_ticks(exchange(
     "M894 X" + std::to_string(target[0]) + " Y" + std::to_string(target[1]) +
-    " Z" + std::to_string(target[2]) + "\nM893", 1s, stop, true), encoder_report);
+    " Z" + std::to_string(target[2]) + "\nM893", 1s, stop, true));
+}
+
+void StockFirmware::quick_stop() noexcept
+{
+  if (fd_ < 0) {
+    return;
+  }
+  try {
+    std::ignore = exchange("M410", 200ms);
+  } catch (...) {
+  }
 }
 
 JointPositions StockFirmware::to_positions(const EncoderTicks & sample) const
@@ -125,8 +152,9 @@ EncoderTicks StockFirmware::to_ticks(const JointPositions & positions) const
 {
   EncoderTicks result;
   for (size_t i = 0; i < result.size(); ++i) {
-    result[i] = (zero_[i] + std::lround(positions[i] / radians_per_tick) + ticks_per_turn) %
-      ticks_per_turn;
+    const long raw = zero_[i] + std::lround(positions[i] / radians_per_tick);
+    const long wrapped = ((raw % ticks_per_turn) + ticks_per_turn) % ticks_per_turn;
+    result[i] = static_cast<int>(wrapped);
   }
   return result;
 }
@@ -169,12 +197,43 @@ std::vector<std::string> StockFirmware::exchange(
       continue;
     }
     check(written, "write DexArm command");
-    offset += written;
+    offset += static_cast<size_t>(written);
   }
 
   std::vector<std::string> lines;
-  std::string line;
   size_t received = 0;
+  bool got_encoders = false;
+
+  const auto drain_lines = [&]() -> bool {
+      size_t newline = std::string::npos;
+      while ((newline = rx_buffer_.find('\n')) != std::string::npos) {
+        std::string line = rx_buffer_.substr(0, newline);
+        rx_buffer_.erase(0, newline + 1);
+        if (!line.empty() && line.back() == '\r') {
+          line.pop_back();
+        }
+        if (line == "ok" || line.starts_with("ok ")) {
+          if (!require_encoders || got_encoders) {
+            return true;
+          }
+        } else if (line.starts_with("Error:") || line.find("Unknown command") != std::string::npos ||
+          line == "start" || line.starts_with("Resend:"))
+        {
+          throw std::runtime_error(command.substr(0, command.find('\n')) + ": " + line);
+        } else if (!line.empty()) {
+          if (require_encoders && line.starts_with("M894 ")) {
+            got_encoders = true;
+          }
+          lines.push_back(std::move(line));
+        }
+      }
+      return false;
+    };
+
+  if (drain_lines()) {
+    return lines;
+  }
+
   while (true) {
     wait_for(POLLIN);
     char buffer[256];
@@ -183,34 +242,16 @@ std::vector<std::string> StockFirmware::exchange(
       continue;
     }
     check(count, "read DexArm response");
-    received += count;
+    if (count == 0) {
+      throw std::runtime_error("DexArm serial port disconnected (EOF)");
+    }
+    received += static_cast<size_t>(count);
     if (received > 8192) {
       throw std::runtime_error("oversized DexArm response");
     }
-    for (ssize_t i = 0; i < count; ++i) {
-      if (buffer[i] != '\n') {
-        line += buffer[i];
-        continue;
-      }
-      if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-      }
-      if (line == "ok" || line.starts_with("ok ")) {
-        if (!require_encoders) {
-          return lines;
-        }
-      } else if (line.starts_with("Error:") || line.find("Unknown command") != std::string::npos ||
-        line == "start" || line.starts_with("Resend:"))
-      {
-        throw std::runtime_error(command.substr(0, command.find('\n')) + ": " + line);
-      } else if (!line.empty()) {
-        const bool got_encoders = require_encoders && line.starts_with("M894 ");
-        lines.push_back(std::move(line));
-        if (got_encoders) {
-          return lines;
-        }
-      }
-      line.clear();
+    rx_buffer_.append(buffer, static_cast<size_t>(count));
+    if (drain_lines()) {
+      return lines;
     }
   }
 }

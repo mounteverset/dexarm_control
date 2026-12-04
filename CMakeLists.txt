@@ -19,6 +19,13 @@ install(DIRECTORY config launch urdf DESTINATION share/${PROJECT_NAME})
 install(FILES LICENSE README.md DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_stock_firmware test/test_stock_firmware.cpp src/stock_firmware.cpp)
+  target_compile_features(test_stock_firmware PRIVATE cxx_std_20)
+  target_compile_options(test_stock_firmware PRIVATE -Wall -Wextra -Wpedantic)
+  target_include_directories(test_stock_firmware PRIVATE src)
+  target_link_libraries(test_stock_firmware Threads::Threads util)
+
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(serial_bringup test/test_serial_bringup.py TIMEOUT 65)
 endif()
