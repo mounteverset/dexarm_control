@@ -51,6 +51,11 @@ size_t parse_encoder_axis(const std::string & raw, const std::string & joint_nam
   }
   throw std::runtime_error("invalid encoder_axis '" + raw + "' for " + joint_name);
 }
+
+double distance_mm(const MarlinPoint & a, const MarlinPoint & b)
+{
+  return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
 }  // namespace
 
 class DexArmSystem : public hardware_interface::SystemInterface
@@ -71,6 +76,18 @@ public:
         throw std::runtime_error("allow_motion must be true or false");
       }
       allow_motion_ = mode == "true";
+
+      if (const auto mm_opt = options.find("motion_mode"); mm_opt != options.end()) {
+        if (mm_opt->second == "g1" || mm_opt->second == "g0") {
+          motion_mode_ = MotionMode::G1;
+        } else if (mm_opt->second == "m894") {
+          motion_mode_ = MotionMode::M894;
+        } else {
+          throw std::runtime_error("motion_mode must be 'g1', 'g0', or 'm894'");
+        }
+      }
+      quick_stop_on_deactivate_ = (motion_mode_ == MotionMode::G1);
+
       if (const auto stop_opt = options.find("quick_stop_on_deactivate");
         stop_opt != options.end())
       {
@@ -79,6 +96,22 @@ public:
         }
         quick_stop_on_deactivate_ = stop_opt->second == "true";
       }
+      if (const auto min_f = options.find("g1_min_feedrate"); min_f != options.end()) {
+        g1_min_feedrate_ = parse_double_param(min_f->second, "g1_min_feedrate");
+      }
+      if (const auto max_f = options.find("g1_max_feedrate"); max_f != options.end()) {
+        g1_max_feedrate_ = parse_double_param(max_f->second, "g1_max_feedrate");
+      }
+      if (g1_min_feedrate_ <= 0.0 || g1_max_feedrate_ < g1_min_feedrate_) {
+        throw std::runtime_error("invalid g1_min_feedrate / g1_max_feedrate");
+      }
+      if (const auto accel_opt = options.find("g1_acceleration"); accel_opt != options.end()) {
+        g1_acceleration_ = parse_double_param(accel_opt->second, "g1_acceleration");
+        if (g1_acceleration_ < 20.0 || g1_acceleration_ > 1000.0) {
+          throw std::runtime_error("g1_acceleration must be in [20.0, 1000.0] mm/s^2");
+        }
+      }
+
       if (const auto margin_opt = options.find("measured_limit_margin");
         margin_opt != options.end())
       {
@@ -227,10 +260,18 @@ public:
       if (!firmware_.is_open()) {
         firmware_.open(port_);
       }
-      sample_ = joint_positions(firmware_.read_encoders());
+      const auto initial_ticks = firmware_.read_encoders();
+      sample_ = joint_positions(initial_ticks);
       sampled_at_ = Clock::now();
       if (allow_motion_ && !within_position_limits(sample_, measured_limit_margin_)) {
         throw std::runtime_error("measured pose is outside the configured joint limits");
+      }
+      if (allow_motion_ && motion_mode_ == MotionMode::G1) {
+        firmware_.prepare_g1_mode(initial_ticks, g1_acceleration_);
+        RCLCPP_INFO(
+          get_logger(),
+          "DexArm buffered G0 (M2001) streaming active (dexarm_offset=%.2f mm, accel=%.0f mm/s^2)",
+          firmware_.dexarm_offset_mm(), g1_acceleration_);
       }
       failed_ = false;
       awaiting_move_feedback_ = false;
@@ -283,7 +324,7 @@ public:
     if (!lock.owns_lock()) {
       return return_type::OK;
     }
-    // Stock Marlin cannot report a new position until the in-flight move completes.
+    // Hold the last measured pose while a move or queue-full G1 is awaiting serial completion.
     const bool usable = !failed_ && (awaiting_move_feedback_ || Clock::now() - sampled_at_ <= 200ms);
     for (size_t i = 0; i < states_.size(); ++i) {
       std::ignore = states_[i]->set_value(usable ? sample_[i] : unknown, false);
@@ -326,6 +367,8 @@ public:
   }
 
 private:
+  enum class MotionMode { M894, G1 };
+
   static constexpr double unknown = std::numeric_limits<double>::quiet_NaN();
   // The standalone encoder-only URDF has no calibrated arm geometry.
   static constexpr double bench_radius = 0.035;
@@ -367,7 +410,7 @@ private:
     return result;
   }
 
-  EncoderTicks to_encoder_ticks(const JointPositions & joint_angles) const
+  JointPositions to_encoder_angles(const JointPositions & joint_angles) const
   {
     JointPositions axis_angles{};
     for (size_t i = 0; i < joint_angles.size(); ++i) {
@@ -376,7 +419,12 @@ private:
         upper_limits_[i] - radians_per_tick / 2);
       axis_angles[joint_to_axis_[i]] = encoder_sign_[i] * (clamped - encoder_offset_[i]);
     }
-    return firmware_.to_ticks(axis_angles);
+    return axis_angles;
+  }
+
+  EncoderTicks to_encoder_ticks(const JointPositions & joint_angles) const
+  {
+    return firmware_.to_ticks(to_encoder_angles(joint_angles));
   }
 
   static int max_tick_distance(const EncoderTicks & a, const EncoderTicks & b)
@@ -392,15 +440,25 @@ private:
 
   void run_serial(std::stop_token stop)
   {
-    std::optional<EncoderTicks> last_target;
+    std::optional<EncoderTicks> last_m894_target;
     int retries_for_target = 0;
     std::optional<EncoderTicks> move_feedback;
+
+    std::optional<MarlinPoint> last_g1_target;
+    std::optional<MarlinPoint> prev_desired_pt;
+    Clock::time_point last_g1_time{};
+    Clock::time_point last_desired_change{};
+    Clock::time_point last_y_fallback_log{};
+    Clock::time_point last_lag_log{};
+
     std::mutex sleep_mutex;
     std::condition_variable_any sleep_cv;
+    const auto poll_period = (motion_mode_ == MotionMode::G1) ? 25ms : 33ms;
 
     try {
       while (!stop.stop_requested()) {
-        const auto next_poll = Clock::now() + 33ms;
+        const auto loop_start = Clock::now();
+        const auto next_poll = loop_start + poll_period;
         const auto measured_ticks = move_feedback ? *move_feedback : firmware_.read_encoders(stop);
         move_feedback.reset();
         const auto measured = joint_positions(measured_ticks);
@@ -419,33 +477,106 @@ private:
           throw std::runtime_error("measured pose left the configured joint limits");
         }
         if (desired && !stop.stop_requested()) {
-          const auto target = to_encoder_ticks(*desired);
-          const auto quantized = joint_positions(target);
-          const bool is_new_target = target != last_target;
-          const bool needs_settle_retry =
-            !is_new_target && retries_for_target < 1 &&
-            max_tick_distance(target, measured_ticks) > retry_deadband_ticks;
+          if (motion_mode_ == MotionMode::G1) {
+            const auto target_angles = to_encoder_angles(*desired);
+            const auto target_pt = firmware_.to_marlin_point(target_angles);
+            const auto measured_pt = firmware_.to_marlin_point(firmware_.to_positions(measured_ticks));
 
-          if ((is_new_target || needs_settle_retry) && within_position_limits(quantized, 0.0)) {
-            for (size_t i = 0; i < quantized.size(); ++i) {
-              // M894 takes the shorter encoder arc, which can cross a joint limit.
-              if (std::abs(quantized[i] - measured[i]) >= std::numbers::pi) {
-                throw std::runtime_error(
-                  "encoder target is at least half a turn from the measured pose");
-              }
+            if (!last_g1_target) {
+              last_g1_target = measured_pt;
+              last_g1_time = loop_start;
             }
-            if (target != measured_ticks) {
-              {
-                std::lock_guard lock(mailbox_);
-                awaiting_move_feedback_ = true;
-              }
-              move_feedback = firmware_.move_to_encoders(target, stop);
+            if (!prev_desired_pt || distance_mm(target_pt, *prev_desired_pt) >= 0.02) {
+              prev_desired_pt = target_pt;
+              last_desired_change = loop_start;
             }
-            if (is_new_target) {
-              last_target = target;
-              retries_for_target = 0;
+
+            if (target_pt.y > 1.0) {
+              const double seg_dist = distance_mm(target_pt, *last_g1_target);
+              const bool settled_snap =
+                seg_dist >= 0.05 && (loop_start - last_desired_change) >= 40ms;
+              if (seg_dist >= 0.15 || settled_snap) {
+                const double raw_dt =
+                  std::chrono::duration<double>(loop_start - last_g1_time).count();
+                // If resuming after an idle gap (>100 ms), use one loop period so the first
+                // trajectory segment isn't throttled down by the idle duration.
+                const double dt = (raw_dt > 0.100) ? 0.025 : std::clamp(raw_dt, 0.020, 0.100);
+                const double tracking_err = distance_mm(target_pt, measured_pt);
+                const double v_seg = seg_dist / dt;
+                const double v_catchup = 2.5 * std::max(0.0, tracking_err - seg_dist);
+                const double feedrate = std::clamp(
+                  60.0 * (1.05 * v_seg + v_catchup), g1_min_feedrate_, g1_max_feedrate_);
+                if (tracking_err > 20.0 && loop_start - last_lag_log >= 1s) {
+                  last_lag_log = loop_start;
+                  RCLCPP_WARN(
+                    get_logger(),
+                    "G0 tracking lag %.1f mm (measured=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) F%.0f)",
+                    tracking_err, measured_pt.x, measured_pt.y, measured_pt.z,
+                    target_pt.x, target_pt.y, target_pt.z, feedrate);
+                }
+                {
+                  std::lock_guard lock(mailbox_);
+                  awaiting_move_feedback_ = true;
+                }
+                firmware_.move_g1(target_pt, feedrate, stop);
+                {
+                  std::lock_guard lock(mailbox_);
+                  awaiting_move_feedback_ = false;
+                }
+                last_g1_target = target_pt;
+                last_g1_time = Clock::now();
+              }
             } else {
-              ++retries_for_target;
+              // Marlin G1 rejects y <= 0 (|base yaw| >= 90 deg); fall back to M894 cleanly.
+              if (loop_start - last_y_fallback_log >= 2s) {
+                last_y_fallback_log = loop_start;
+                RCLCPP_WARN(
+                  get_logger(),
+                  "Target has Marlin Y=%.1f mm <= 1.0 mm (|base yaw| near/past 90 deg); "
+                  "falling back to M894",
+                  target_pt.y);
+              }
+              const auto target = firmware_.to_ticks(target_angles);
+              if (target != measured_ticks && target != last_m894_target) {
+                {
+                  std::lock_guard lock(mailbox_);
+                  awaiting_move_feedback_ = true;
+                }
+                move_feedback = firmware_.move_to_encoders(target, stop);
+                last_m894_target = target;
+                last_g1_target = target_pt;
+                last_g1_time = Clock::now();
+              }
+            }
+          } else {
+            const auto target = to_encoder_ticks(*desired);
+            const auto quantized = joint_positions(target);
+            const bool is_new_target = target != last_m894_target;
+            const bool needs_settle_retry =
+              !is_new_target && retries_for_target < 1 &&
+              max_tick_distance(target, measured_ticks) > retry_deadband_ticks;
+
+            if ((is_new_target || needs_settle_retry) && within_position_limits(quantized, 0.0)) {
+              for (size_t i = 0; i < quantized.size(); ++i) {
+                // M894 takes the shorter encoder arc, which can cross a joint limit.
+                if (std::abs(quantized[i] - measured[i]) >= std::numbers::pi) {
+                  throw std::runtime_error(
+                    "encoder target is at least half a turn from the measured pose");
+                }
+              }
+              if (target != measured_ticks) {
+                {
+                  std::lock_guard lock(mailbox_);
+                  awaiting_move_feedback_ = true;
+                }
+                move_feedback = firmware_.move_to_encoders(target, stop);
+              }
+              if (is_new_target) {
+                last_m894_target = target;
+                retries_for_target = 0;
+              } else {
+                ++retries_for_target;
+              }
             }
           }
         }
@@ -489,7 +620,11 @@ private:
   std::array<hardware_interface::CommandInterface::SharedPtr, 3> commands_;
   std::string port_;
   bool allow_motion_ = false;
+  MotionMode motion_mode_ = MotionMode::M894;
   bool quick_stop_on_deactivate_ = false;
+  double g1_min_feedrate_ = 300.0;
+  double g1_max_feedrate_ = 18000.0;
+  double g1_acceleration_ = 350.0;
   double measured_limit_margin_ = 0.0;
   bool elbow_limits_enabled_ = false;
   double elbow_min_angle_ = 0.0;

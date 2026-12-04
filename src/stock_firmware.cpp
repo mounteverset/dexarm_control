@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <fcntl.h>
 #include <poll.h>
 #include <regex>
@@ -23,6 +24,10 @@ const std::regex calibration_report(
   R"(echo:\s+M889 X([0-9]{1,4}) Y([0-9]{1,4}) Z([0-9]{1,4})\s*)");
 const std::regex encoder_report(
   R"(M894 X([0-9]{1,4}) Y([0-9]{1,4}) Z([0-9]{1,4})\s*)");
+const std::regex module_offset_report(
+  R"(echo:\s*FRONT_MODULE_OFFSET\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*)");
+const std::regex m114_report(
+  R"(X:([+-]?[0-9]+(?:\.[0-9]+)?)\s+Y:([+-]?[0-9]+(?:\.[0-9]+)?)\s+Z:([+-]?[0-9]+(?:\.[0-9]+)?).*)");
 
 void check(ssize_t result, const char * operation)
 {
@@ -57,6 +62,61 @@ EncoderTicks parse_encoder_ticks(const std::vector<std::string> & lines)
   return parse_ticks(lines, encoder_report);
 }
 
+std::optional<double> parse_front_module_offset(const std::vector<std::string> & lines)
+{
+  for (const auto & line : lines) {
+    std::smatch match;
+    if (std::regex_match(line, match, module_offset_report)) {
+      const double value = std::stod(match[1]);
+      if (std::isfinite(value) && value >= 0.0 && value <= 250.0) {
+        return value;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<MarlinPoint> parse_m114_position(const std::vector<std::string> & lines)
+{
+  for (const auto & line : lines) {
+    std::smatch match;
+    if (std::regex_match(line, match, m114_report)) {
+      MarlinPoint pt{std::stod(match[1]), std::stod(match[2]), std::stod(match[3])};
+      if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
+        return pt;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+MarlinPoint marlin_forward_kinematics(
+  const JointPositions & encoder_angles_rad, double dexarm_offset_mm)
+{
+  constexpr double rad_to_deg = 180.0 / std::numbers::pi;
+  const double a_deg = encoder_angles_rad[0] * rad_to_deg;
+  const double b_deg = encoder_angles_rad[1] * rad_to_deg;
+  const double c_deg = encoder_angles_rad[2] * rad_to_deg;
+
+  // Matches Marlin_For_DexArm forward_kinematics_DEXARM_position() exactly.
+  const double b_rad = (marlin_start_b_deg - b_deg) / marlin_math_trans;
+  const double c_rad = (marlin_start_c_deg + c_deg) / marlin_math_trans;
+  const double a_rad = a_deg / marlin_math_trans;
+
+  const double l1 =
+    marlin_arm_length_mm * std::cos(b_rad) +
+    marlin_arm_length_mm * std::sin(c_rad) +
+    dexarm_offset_mm;
+
+  MarlinPoint point;
+  point.x = l1 * std::sin(a_rad);
+  point.y = l1 * std::cos(a_rad);
+  point.z =
+    marlin_arm_length_mm * std::sin(b_rad) -
+    marlin_arm_length_mm * std::cos(c_rad);
+  return point;
+}
+
 StockFirmware::~StockFirmware()
 {
   close();
@@ -81,6 +141,7 @@ void StockFirmware::open(const std::string & path)
     configured_ = true;
     check(tcflush(fd_, TCIFLUSH), "discard previous serial input");
     rx_buffer_.clear();
+    z_leveling_offset_mm_ = 0.0;
 
     const auto board = exchange("M2011", 1s);
     const auto firmware = exchange("M2010", 1s);
@@ -89,7 +150,11 @@ void StockFirmware::open(const std::string & path)
     {
       throw std::runtime_error("stock backend expects DexArm hardware V3.2 and firmware V2.4.4");
     }
-    zero_ = parse_calibration_ticks(exchange("M503", 1s));
+    const auto m503 = exchange("M503", 1s);
+    zero_ = parse_calibration_ticks(m503);
+    const double module_offset =
+      parse_front_module_offset(m503).value_or(marlin_default_module_offset_mm);
+    dexarm_offset_mm_ = module_offset + marlin_rot_offset_mm;
   } catch (...) {
     close();
     throw;
@@ -126,6 +191,54 @@ EncoderTicks StockFirmware::move_to_encoders(const EncoderTicks & target, std::s
     " Z" + std::to_string(target[2]) + "\nM893", 1s, stop, true));
 }
 
+void StockFirmware::prepare_g1_mode(
+  const EncoderTicks & current_ticks, double acceleration_mm_s2, std::stop_token stop)
+{
+  std::ignore = exchange("G90", 500ms, stop);
+  // M2001 selects FAST_MODE so G0 queues 1 joint-space planner block per command
+  // instead of splitting into 0.5 mm sub-blocks that overflow Marlin's 16-block buffer.
+  std::ignore = exchange("M2001", 500ms, stop);
+  // Raise RAM-only acceleration from Marlin's 60 mm/s^2 default and disable SLOWDOWN
+  // (DEFAULT_MINSEGMENTTIME=20000 us), which otherwise throttles short streaming segments.
+  char accel_cmd[48];
+  const int accel_len = std::snprintf(
+    accel_cmd, sizeof(accel_cmd), "M204 P%.1f T%.1f", acceleration_mm_s2, acceleration_mm_s2);
+  if (accel_len > 0 && static_cast<size_t>(accel_len) < sizeof(accel_cmd)) {
+    std::ignore = exchange(std::string(accel_cmd, static_cast<size_t>(accel_len)), 500ms, stop);
+  }
+  std::ignore = exchange("M205 B0", 500ms, stop);
+
+  // Sync any active Marlin bed-leveling Z offset against the measured encoder FK.
+  const auto m114_lines = exchange("M114", 500ms, stop);
+  if (const auto m114 = parse_m114_position(m114_lines)) {
+    const auto fk = marlin_forward_kinematics(to_positions(current_ticks), dexarm_offset_mm_);
+    const double dz = fk.z - m114->z;
+    if (std::isfinite(dz) && std::abs(dz) <= 20.0) {
+      z_leveling_offset_mm_ = dz;
+    }
+  }
+}
+
+void StockFirmware::move_g1(
+  const MarlinPoint & target, double feedrate_mm_min, std::stop_token stop)
+{
+  char cmd[96];
+  const int len = std::snprintf(
+    cmd, sizeof(cmd), "G0 X%.3f Y%.3f Z%.3f F%.1f",
+    target.x, target.y, target.z, feedrate_mm_min);
+  if (len <= 0 || static_cast<size_t>(len) >= sizeof(cmd)) {
+    throw std::runtime_error("failed to format G0 command");
+  }
+  const auto lines = exchange(std::string(cmd, static_cast<size_t>(len)), 2s, stop);
+  for (const auto & line : lines) {
+    if (line.find("beyond limit") != std::string::npos ||
+      line.find("Send M1112") != std::string::npos)
+    {
+      throw std::runtime_error("G0 rejected by firmware: " + line);
+    }
+  }
+}
+
 void StockFirmware::quick_stop() noexcept
 {
   if (fd_ < 0) {
@@ -157,6 +270,13 @@ EncoderTicks StockFirmware::to_ticks(const JointPositions & positions) const
     result[i] = static_cast<int>(wrapped);
   }
   return result;
+}
+
+MarlinPoint StockFirmware::to_marlin_point(const JointPositions & encoder_angles_rad) const
+{
+  auto pt = marlin_forward_kinematics(encoder_angles_rad, dexarm_offset_mm_);
+  pt.z -= z_leveling_offset_mm_;
+  return pt;
 }
 
 std::vector<std::string> StockFirmware::exchange(
