@@ -54,7 +54,9 @@ public:
   bool is_open() const noexcept {return fd_ >= 0;}
 
   EncoderTicks read_encoders(std::stop_token stop = {});
-  EncoderTicks move_to_encoders(const EncoderTicks & target, std::stop_token stop);
+  EncoderTicks move_to_encoders(
+    const EncoderTicks & target, std::stop_token stop,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(1000));
 
   // Prepare non-blocking buffered streaming (G90 + M2001 fast 1-block mode +
   // M204 acceleration + M205 B0 disable slowdown + M114 Z leveling sync).

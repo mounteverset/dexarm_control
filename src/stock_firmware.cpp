@@ -183,12 +183,13 @@ EncoderTicks StockFirmware::read_encoders(std::stop_token stop)
   return parse_encoder_ticks(exchange("M893", 300ms, stop, true));
 }
 
-EncoderTicks StockFirmware::move_to_encoders(const EncoderTicks & target, std::stop_token stop)
+EncoderTicks StockFirmware::move_to_encoders(
+  const EncoderTicks & target, std::stop_token stop, std::chrono::milliseconds timeout)
 {
   // Marlin runs the encoder poll after the blocking move, even if the move's ok gets lost.
   return parse_encoder_ticks(exchange(
     "M894 X" + std::to_string(target[0]) + " Y" + std::to_string(target[1]) +
-    " Z" + std::to_string(target[2]) + "\nM893", 1s, stop, true));
+    " Z" + std::to_string(target[2]) + "\nM893", timeout, stop, true));
 }
 
 void StockFirmware::prepare_g1_mode(

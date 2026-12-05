@@ -446,14 +446,17 @@ private:
 
     std::optional<MarlinPoint> last_g1_target;
     std::optional<MarlinPoint> prev_desired_pt;
-    Clock::time_point last_g1_time{};
+    Clock::time_point last_g1_cmd_time{};
     Clock::time_point last_desired_change{};
     Clock::time_point last_y_fallback_log{};
     Clock::time_point last_lag_log{};
+    double v_seg_smooth = 0.0;
+    bool g1_moving = false;
 
     std::mutex sleep_mutex;
     std::condition_variable_any sleep_cv;
-    const auto poll_period = (motion_mode_ == MotionMode::G1) ? 25ms : 33ms;
+    // 30 ms is an exact 3x multiple of the 100 Hz controller update rate (avoids beat jitter).
+    const auto poll_period = (motion_mode_ == MotionMode::G1) ? 30ms : 33ms;
 
     try {
       while (!stop.stop_requested()) {
@@ -463,6 +466,7 @@ private:
         move_feedback.reset();
         const auto measured = joint_positions(measured_ticks);
         std::optional<JointPositions> desired;
+        Clock::time_point desired_at{};
         {
           std::lock_guard lock(mailbox_);
           sample_ = measured;
@@ -470,6 +474,7 @@ private:
           awaiting_move_feedback_ = false;
           if (sampled_at_ - requested_at_ <= 150ms) {
             desired = pending_;
+            desired_at = requested_at_;
           }
           pending_.reset();
         }
@@ -484,7 +489,7 @@ private:
 
             if (!last_g1_target) {
               last_g1_target = measured_pt;
-              last_g1_time = loop_start;
+              last_g1_cmd_time = desired_at;
             }
             if (!prev_desired_pt || distance_mm(target_pt, *prev_desired_pt) >= 0.02) {
               prev_desired_pt = target_pt;
@@ -494,23 +499,33 @@ private:
             if (target_pt.y > 1.0) {
               const double seg_dist = distance_mm(target_pt, *last_g1_target);
               const bool settled_snap =
-                seg_dist >= 0.05 && (loop_start - last_desired_change) >= 40ms;
-              if (seg_dist >= 0.15 || settled_snap) {
+                seg_dist >= 0.05 && (loop_start - last_desired_change) >= 50ms;
+              if (seg_dist < 0.02) {
+                last_g1_cmd_time = desired_at;
+                g1_moving = false;
+              } else if (seg_dist >= 0.15 || settled_snap) {
                 const double raw_dt =
-                  std::chrono::duration<double>(loop_start - last_g1_time).count();
-                // If resuming after an idle gap (>100 ms), use one loop period so the first
-                // trajectory segment isn't throttled down by the idle duration.
-                const double dt = (raw_dt > 0.100) ? 0.025 : std::clamp(raw_dt, 0.020, 0.100);
-                const double tracking_err = distance_mm(target_pt, measured_pt);
+                  std::chrono::duration<double>(desired_at - last_g1_cmd_time).count();
+                const double dt = (!g1_moving || raw_dt <= 0.005 || raw_dt > 0.150) ?
+                  0.030 : std::clamp(raw_dt, 0.010, 0.150);
                 const double v_seg = seg_dist / dt;
-                const double v_catchup = 2.5 * std::max(0.0, tracking_err - seg_dist);
+                v_seg_smooth = g1_moving ? (0.6 * v_seg + 0.4 * v_seg_smooth) : v_seg;
+                g1_moving = true;
+
+                const double tracking_err = distance_mm(target_pt, measured_pt);
+                // Gentle, bounded trim so feedrate follows MoveIt's smooth velocity profile
+                // without surging or oscillating.
+                const double v_trim = std::min(
+                  0.20 * v_seg_smooth + 10.0,
+                  0.40 * std::max(0.0, tracking_err - 10.0));
                 const double feedrate = std::clamp(
-                  60.0 * (1.05 * v_seg + v_catchup), g1_min_feedrate_, g1_max_feedrate_);
-                if (tracking_err > 20.0 && loop_start - last_lag_log >= 1s) {
+                  60.0 * (1.05 * v_seg_smooth + v_trim), g1_min_feedrate_, g1_max_feedrate_);
+                if (tracking_err > 30.0 && loop_start - last_lag_log >= 1s) {
                   last_lag_log = loop_start;
                   RCLCPP_WARN(
                     get_logger(),
-                    "G0 tracking lag %.1f mm (measured=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) F%.0f)",
+                    "G0 tracking lag %.1f mm (measured=(%.1f,%.1f,%.1f) "
+                    "target=(%.1f,%.1f,%.1f) F%.0f)",
                     tracking_err, measured_pt.x, measured_pt.y, measured_pt.z,
                     target_pt.x, target_pt.y, target_pt.z, feedrate);
                 }
@@ -524,10 +539,10 @@ private:
                   awaiting_move_feedback_ = false;
                 }
                 last_g1_target = target_pt;
-                last_g1_time = Clock::now();
+                last_g1_cmd_time = desired_at;
               }
             } else {
-              // Marlin G1 rejects y <= 0 (|base yaw| >= 90 deg); fall back to M894 cleanly.
+              // Marlin G0/G1 rejects y <= 0 (|base yaw| >= 90 deg); fall back to M894 cleanly.
               if (loop_start - last_y_fallback_log >= 2s) {
                 last_y_fallback_log = loop_start;
                 RCLCPP_WARN(
@@ -538,14 +553,19 @@ private:
               }
               const auto target = firmware_.to_ticks(target_angles);
               if (target != measured_ticks && target != last_m894_target) {
+                const double max_deg =
+                  max_tick_distance(target, measured_ticks) * (360.0 / ticks_per_turn);
+                const auto m894_timeout = std::chrono::milliseconds(
+                  std::clamp(static_cast<int>(1500.0 + max_deg * 50.0), 1500, 6000));
                 {
                   std::lock_guard lock(mailbox_);
                   awaiting_move_feedback_ = true;
                 }
-                move_feedback = firmware_.move_to_encoders(target, stop);
+                move_feedback = firmware_.move_to_encoders(target, stop, m894_timeout);
                 last_m894_target = target;
                 last_g1_target = target_pt;
-                last_g1_time = Clock::now();
+                last_g1_cmd_time = desired_at;
+                g1_moving = false;
               }
             }
           } else {
