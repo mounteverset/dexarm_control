@@ -4,6 +4,7 @@
 #include <chrono>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <termios.h>
@@ -29,6 +30,14 @@ struct MarlinPoint
   double x = 0.0;  // mm
   double y = 0.0;  // mm (+Y is forward in Marlin; must stay > 0 for G1)
   double z = 0.0;  // mm
+};
+
+// Raised when Marlin rejects a G0 move with a soft workspace "beyond limit" message
+// while the serial connection and controller remain healthy.
+class FirmwareLimitError : public std::runtime_error
+{
+public:
+  using std::runtime_error::runtime_error;
 };
 
 // Pure parsing & Marlin kinematics helpers exposed for unit testing.
@@ -66,6 +75,7 @@ public:
   // Queue a single-block non-blocking G0 move into Marlin's lookahead planner.
   void move_g1(const MarlinPoint & target, double feedrate_mm_min, std::stop_token stop);
 
+  void release_steppers();
   void quick_stop() noexcept;
 
   JointPositions to_positions(const EncoderTicks & sample) const;

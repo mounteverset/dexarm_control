@@ -77,6 +77,16 @@ public:
       }
       allow_motion_ = mode == "true";
 
+      if (const auto rel_opt = options.find("release_steppers"); rel_opt != options.end()) {
+        if (rel_opt->second != "true" && rel_opt->second != "false") {
+          throw std::runtime_error("release_steppers must be true or false");
+        }
+        release_steppers_ = rel_opt->second == "true";
+      }
+      if (release_steppers_ && allow_motion_) {
+        throw std::runtime_error("release_steppers cannot be combined with allow_motion");
+      }
+
       if (const auto mm_opt = options.find("motion_mode"); mm_opt != options.end()) {
         if (mm_opt->second == "g1" || mm_opt->second == "g0") {
           motion_mode_ = MotionMode::G1;
@@ -119,6 +129,14 @@ public:
         if (measured_limit_margin_ < 0.0 || measured_limit_margin_ > 0.25) {
           throw std::runtime_error("measured_limit_margin must be in [0.0, 0.25] rad");
         }
+      }
+      if (const auto fault_lim_opt = options.find("fault_on_measured_limit");
+        fault_lim_opt != options.end())
+      {
+        if (fault_lim_opt->second != "true" && fault_lim_opt->second != "false") {
+          throw std::runtime_error("fault_on_measured_limit must be true or false");
+        }
+        fault_on_measured_limit_ = fault_lim_opt->second == "true";
       }
 
       const auto elbow_min_opt = options.find("elbow_min_angle");
@@ -263,8 +281,20 @@ public:
       const auto initial_ticks = firmware_.read_encoders();
       sample_ = joint_positions(initial_ticks);
       sampled_at_ = Clock::now();
+      if (release_steppers_) {
+        RCLCPP_WARN(get_logger(), "Releasing steppers (M18); keep arm physically supported");
+        firmware_.release_steppers();
+      }
       if (allow_motion_ && !within_position_limits(sample_, measured_limit_margin_)) {
-        throw std::runtime_error("measured pose is outside the configured joint limits");
+        const auto detail = describe_limit_violation(sample_, measured_limit_margin_);
+        if (fault_on_measured_limit_) {
+          throw std::runtime_error(
+            "measured pose is outside the configured joint limits: " + detail);
+        }
+        RCLCPP_WARN(
+          get_logger(),
+          "Initial measured pose is outside soft joint limits (%s); only in-limit targets will be accepted",
+          detail.c_str());
       }
       if (allow_motion_ && motion_mode_ == MotionMode::G1) {
         firmware_.prepare_g1_mode(initial_ticks, g1_acceleration_);
@@ -374,6 +404,37 @@ private:
   static constexpr double bench_radius = 0.035;
   static constexpr int retry_deadband_ticks = 2;
 
+  std::string describe_limit_violation(const JointPositions & values, double margin) const
+  {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "q=[" << values[0] << ", " << values[1] << ", " << values[2] << "]";
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (!std::isfinite(values[i]) || values[i] < lower_limits_[i] - margin ||
+        values[i] > upper_limits_[i] + margin)
+      {
+        out << "; " << names_[i] << "=" << values[i]
+            << " outside [" << lower_limits_[i] << ", " << upper_limits_[i]
+            << "] +/- " << margin;
+      }
+    }
+    if (elbow_limits_enabled_) {
+      const double q1 = values[axis_to_joint_[1]];
+      const double q2 = values[axis_to_joint_[2]];
+      const double theta1 = lower_arm_zero_angle_ - q1;
+      const double theta2 = upper_arm_zero_angle_ - q2;
+      const double gamma = std::numbers::pi - (theta1 - theta2);
+      if (!std::isfinite(gamma) || gamma < elbow_min_angle_ - margin ||
+        gamma > elbow_max_angle_ + margin)
+      {
+        out << "; elbow=" << gamma
+            << " outside [" << elbow_min_angle_ << ", " << elbow_max_angle_
+            << "] +/- " << margin;
+      }
+    }
+    return out.str();
+  }
+
   bool within_position_limits(const JointPositions & values, double margin) const
   {
     for (size_t i = 0; i < values.size(); ++i) {
@@ -445,11 +506,14 @@ private:
     std::optional<EncoderTicks> move_feedback;
 
     std::optional<MarlinPoint> last_g1_target;
+    std::optional<MarlinPoint> last_rejected_g1_target;
     std::optional<MarlinPoint> prev_desired_pt;
     Clock::time_point last_g1_cmd_time{};
     Clock::time_point last_desired_change{};
     Clock::time_point last_y_fallback_log{};
     Clock::time_point last_lag_log{};
+    Clock::time_point last_measured_limit_log{};
+    Clock::time_point last_firmware_limit_log{};
     double v_seg_smooth = 0.0;
     bool g1_moving = false;
 
@@ -479,7 +543,18 @@ private:
           pending_.reset();
         }
         if (allow_motion_ && !within_position_limits(measured, measured_limit_margin_)) {
-          throw std::runtime_error("measured pose left the configured joint limits");
+          const auto detail = describe_limit_violation(measured, measured_limit_margin_);
+          if (fault_on_measured_limit_) {
+            throw std::runtime_error(
+              "measured pose left the configured joint limits: " + detail);
+          }
+          if (loop_start - last_measured_limit_log >= 2s) {
+            last_measured_limit_log = loop_start;
+            RCLCPP_WARN(
+              get_logger(),
+              "Measured pose outside soft joint limits (%s); continuing with in-limit targets only",
+              detail.c_str());
+          }
         }
         if (desired && !stop.stop_requested()) {
           if (motion_mode_ == MotionMode::G1) {
@@ -497,49 +572,73 @@ private:
             }
 
             if (target_pt.y > 1.0) {
-              const double seg_dist = distance_mm(target_pt, *last_g1_target);
-              const bool settled_snap =
-                seg_dist >= 0.05 && (loop_start - last_desired_change) >= 50ms;
-              if (seg_dist < 0.02) {
+              if (last_rejected_g1_target && distance_mm(target_pt, *last_rejected_g1_target) < 0.5) {
                 last_g1_cmd_time = desired_at;
                 g1_moving = false;
-              } else if (seg_dist >= 0.15 || settled_snap) {
-                const double raw_dt =
-                  std::chrono::duration<double>(desired_at - last_g1_cmd_time).count();
-                const double dt = (!g1_moving || raw_dt <= 0.005 || raw_dt > 0.150) ?
-                  0.030 : std::clamp(raw_dt, 0.010, 0.150);
-                const double v_seg = seg_dist / dt;
-                v_seg_smooth = g1_moving ? (0.6 * v_seg + 0.4 * v_seg_smooth) : v_seg;
-                g1_moving = true;
+              } else {
+                const double seg_dist = distance_mm(target_pt, *last_g1_target);
+                const bool settled_snap =
+                  seg_dist >= 0.05 && (loop_start - last_desired_change) >= 50ms;
+                if (seg_dist < 0.02) {
+                  last_g1_cmd_time = desired_at;
+                  g1_moving = false;
+                } else if (seg_dist >= 0.15 || settled_snap) {
+                  const double raw_dt =
+                    std::chrono::duration<double>(desired_at - last_g1_cmd_time).count();
+                  const double dt = (!g1_moving || raw_dt <= 0.005 || raw_dt > 0.150) ?
+                    0.030 : std::clamp(raw_dt, 0.010, 0.150);
+                  const double v_seg = seg_dist / dt;
+                  v_seg_smooth = g1_moving ? (0.6 * v_seg + 0.4 * v_seg_smooth) : v_seg;
+                  g1_moving = true;
 
-                const double tracking_err = distance_mm(target_pt, measured_pt);
-                // Gentle, bounded trim so feedrate follows MoveIt's smooth velocity profile
-                // without surging or oscillating.
-                const double v_trim = std::min(
-                  0.20 * v_seg_smooth + 10.0,
-                  0.40 * std::max(0.0, tracking_err - 10.0));
-                const double feedrate = std::clamp(
-                  60.0 * (1.05 * v_seg_smooth + v_trim), g1_min_feedrate_, g1_max_feedrate_);
-                if (tracking_err > 30.0 && loop_start - last_lag_log >= 1s) {
-                  last_lag_log = loop_start;
-                  RCLCPP_WARN(
-                    get_logger(),
-                    "G0 tracking lag %.1f mm (measured=(%.1f,%.1f,%.1f) "
-                    "target=(%.1f,%.1f,%.1f) F%.0f)",
-                    tracking_err, measured_pt.x, measured_pt.y, measured_pt.z,
-                    target_pt.x, target_pt.y, target_pt.z, feedrate);
+                  const double tracking_err = distance_mm(target_pt, measured_pt);
+                  // Bounded catch-up trim so feedrate follows smooth velocity profiles
+                  // without getting stuck slow when tracking lag builds up.
+                  const double v_trim = std::min(
+                    0.50 * v_seg_smooth + 40.0,
+                    1.50 * std::max(0.0, tracking_err - 8.0));
+                  const double feedrate = std::clamp(
+                    60.0 * (1.05 * v_seg_smooth + v_trim), g1_min_feedrate_, g1_max_feedrate_);
+                  if (tracking_err > 30.0 && loop_start - last_lag_log >= 1s) {
+                    last_lag_log = loop_start;
+                    RCLCPP_WARN(
+                      get_logger(),
+                      "G0 tracking lag %.1f mm (measured=(%.1f,%.1f,%.1f) "
+                      "target=(%.1f,%.1f,%.1f) F%.0f)",
+                      tracking_err, measured_pt.x, measured_pt.y, measured_pt.z,
+                      target_pt.x, target_pt.y, target_pt.z, feedrate);
+                  }
+                  {
+                    std::lock_guard lock(mailbox_);
+                    awaiting_move_feedback_ = true;
+                  }
+                  try {
+                    firmware_.move_g1(target_pt, feedrate, stop);
+                    {
+                      std::lock_guard lock(mailbox_);
+                      awaiting_move_feedback_ = false;
+                    }
+                    last_g1_target = target_pt;
+                    last_rejected_g1_target.reset();
+                    last_g1_cmd_time = desired_at;
+                  } catch (const FirmwareLimitError & limit_err) {
+                    {
+                      std::lock_guard lock(mailbox_);
+                      awaiting_move_feedback_ = false;
+                    }
+                    last_g1_target = measured_pt;
+                    last_rejected_g1_target = target_pt;
+                    last_g1_cmd_time = desired_at;
+                    g1_moving = false;
+                    if (loop_start - last_firmware_limit_log >= 1s) {
+                      last_firmware_limit_log = loop_start;
+                      RCLCPP_WARN(
+                        get_logger(),
+                        "Firmware soft-limit rejection (%s); holding pose until target returns inside workspace",
+                        limit_err.what());
+                    }
+                  }
                 }
-                {
-                  std::lock_guard lock(mailbox_);
-                  awaiting_move_feedback_ = true;
-                }
-                firmware_.move_g1(target_pt, feedrate, stop);
-                {
-                  std::lock_guard lock(mailbox_);
-                  awaiting_move_feedback_ = false;
-                }
-                last_g1_target = target_pt;
-                last_g1_cmd_time = desired_at;
               }
             } else {
               // Marlin G0/G1 rejects y <= 0 (|base yaw| >= 90 deg); fall back to M894 cleanly.
@@ -640,12 +739,14 @@ private:
   std::array<hardware_interface::CommandInterface::SharedPtr, 3> commands_;
   std::string port_;
   bool allow_motion_ = false;
+  bool release_steppers_ = false;
   MotionMode motion_mode_ = MotionMode::M894;
   bool quick_stop_on_deactivate_ = false;
   double g1_min_feedrate_ = 300.0;
   double g1_max_feedrate_ = 18000.0;
   double g1_acceleration_ = 350.0;
   double measured_limit_margin_ = 0.0;
+  bool fault_on_measured_limit_ = true;
   bool elbow_limits_enabled_ = false;
   double elbow_min_angle_ = 0.0;
   double elbow_max_angle_ = std::numbers::pi;

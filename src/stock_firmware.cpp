@@ -232,12 +232,18 @@ void StockFirmware::move_g1(
   }
   const auto lines = exchange(std::string(cmd, static_cast<size_t>(len)), 2s, stop);
   for (const auto & line : lines) {
-    if (line.find("beyond limit") != std::string::npos ||
-      line.find("Send M1112") != std::string::npos)
-    {
-      throw std::runtime_error("G0 rejected by firmware: " + line);
+    if (line.find("beyond limit") != std::string::npos) {
+      throw FirmwareLimitError("G0 rejected by firmware: " + line);
+    }
+    if (line.find("Send M1112") != std::string::npos) {
+      throw std::runtime_error("G0 rejected by firmware (home arm with M1112 first): " + line);
     }
   }
+}
+
+void StockFirmware::release_steppers()
+{
+  std::ignore = exchange("M18", 500ms);
 }
 
 void StockFirmware::quick_stop() noexcept
